@@ -17,13 +17,22 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import qrcode
-from telegram import Chat, Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 
 LOGGER = logging.getLogger("amneziawg_bot")
 NAME_PATTERN = re.compile(r"^[A-Za-zА-Яа-яЁё0-9_.-]{1,32}$")
+CREATE_NAME, CREATE_SERVER, REVOKE_SERVER, REVOKE_CLIENT = range(4)
 
 
 @dataclass(frozen=True)
@@ -138,8 +147,18 @@ class ClientStore:
                 "SELECT * FROM clients WHERE client_id = ?", (client_id,)
             ).fetchone()
 
-    def active_clients(self) -> list[sqlite3.Row]:
+    def active_clients(self, server_id: str | None = None) -> list[sqlite3.Row]:
         with self.connection() as connection:
+            if server_id is not None:
+                return list(
+                    connection.execute(
+                        """SELECT client_id, server_id, name, address, created_at
+                           FROM clients
+                           WHERE active = 1 AND server_id = ?
+                           ORDER BY created_at DESC LIMIT 100""",
+                        (server_id,),
+                    )
+                )
             return list(
                 connection.execute(
                     """SELECT client_id, server_id, name, address, created_at
@@ -411,6 +430,37 @@ def _authorized(update: Update, admin_ids: set[int]) -> bool:
     )
 
 
+def _main_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("➕ Создать пользователя", callback_data="menu:create")],
+            [InlineKeyboardButton("🗑 Удалить пользователя", callback_data="menu:revoke")],
+            [InlineKeyboardButton("👥 Список пользователей", callback_data="menu:clients")],
+            [InlineKeyboardButton("🖥 Серверы", callback_data="menu:servers")],
+        ]
+    )
+
+
+def _server_keyboard(
+    servers: list[ServerSettings], callback_prefix: str
+) -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton(
+            f"{server.server_id} — {server.endpoint}",
+            callback_data=f"{callback_prefix}:{server.server_id}",
+        )
+        for server in servers
+    ]
+    return InlineKeyboardMarkup(
+        [[button] for button in buttons]
+        + [[InlineKeyboardButton("↩️ В меню", callback_data="menu:cancel")]]
+    )
+
+
+async def _show_menu(message: Any) -> None:
+    await message.reply_text("Выберите действие:", reply_markup=_main_menu_markup())
+
+
 async def start_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE, admin_ids: set[int]
 ) -> None:
@@ -419,10 +469,203 @@ async def start_command(
         return
     await update.effective_message.reply_text(
         "Бот AmneziaWG готов.\n"
-        "/new <имя> — создать клиента\n"
+        "Управляйте пользователями кнопками или командами:\n"
+        "/new <имя> [сервер] — создать клиента\n"
         "/clients — список активных клиентов\n"
-        "/revoke <id> — отозвать клиента"
+        "/revoke <id> — отозвать клиента\n"
+        "/servers — список серверов",
+        reply_markup=_main_menu_markup(),
     )
+
+
+async def menu_action(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_ids: set[int],
+    servers: list[ServerSettings],
+    store: ClientStore,
+) -> int:
+    query = update.callback_query
+    if not _authorized(update, admin_ids):
+        await query.answer()
+        await query.message.reply_text("Доступ запрещён.")
+        return ConversationHandler.END
+
+    await query.answer()
+    action = query.data.partition(":")[2]
+    context.user_data.pop("pending_client_name", None)
+    if action == "create":
+        await query.edit_message_text("Введите имя пользователя (1–32 символа):")
+        return CREATE_NAME
+    if action == "revoke":
+        await query.edit_message_text(
+            "Выберите сервер:",
+            reply_markup=_server_keyboard(servers, "revoke_server"),
+        )
+        return REVOKE_SERVER
+    if action == "clients":
+        rows = await asyncio.to_thread(store.active_clients)
+        text = (
+            "Активных пользователей нет."
+            if not rows
+            else "Активные пользователи:\n"
+            + "\n".join(
+                f"{row['client_id']} — {row['name']} — {row['address']} — {row['server_id']}"
+                for row in rows
+            )
+        )
+        await query.edit_message_text(text, reply_markup=_main_menu_markup())
+        return ConversationHandler.END
+    if action == "servers":
+        await query.edit_message_text(
+            "Настроенные серверы:\n"
+            + "\n".join(f"{server.server_id} — {server.endpoint}" for server in servers),
+            reply_markup=_main_menu_markup(),
+        )
+        return ConversationHandler.END
+
+    await query.edit_message_text("Выберите действие:", reply_markup=_main_menu_markup())
+    return ConversationHandler.END
+
+
+async def create_name_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_ids: set[int],
+    servers: list[ServerSettings],
+) -> int:
+    if not _authorized(update, admin_ids):
+        await update.effective_message.reply_text("Доступ запрещён.")
+        return ConversationHandler.END
+    name = update.effective_message.text.strip()
+    if not NAME_PATTERN.fullmatch(name):
+        await update.effective_message.reply_text(
+            "Недопустимое имя. Используйте 1–32 буквы, цифры, точку, дефис или подчёркивание."
+        )
+        return CREATE_NAME
+
+    context.user_data["pending_client_name"] = name
+    await update.effective_message.reply_text(
+        "Выберите сервер:",
+        reply_markup=_server_keyboard(servers, "create_server"),
+    )
+    return CREATE_SERVER
+
+
+async def create_server_action(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_ids: set[int],
+    managers: dict[str, AmneziaWGManager],
+) -> int:
+    query = update.callback_query
+    if not _authorized(update, admin_ids):
+        await query.answer()
+        await query.message.reply_text("Доступ запрещён.")
+        return ConversationHandler.END
+    await query.answer()
+    server_id = query.data.partition(":")[2]
+    manager = managers.get(server_id)
+    name = context.user_data.pop("pending_client_name", None)
+    message = update.effective_message
+    if manager is None or not isinstance(name, str):
+        await message.reply_text("Не удалось продолжить: сервер или имя не выбраны.")
+        await _show_menu(message)
+        return ConversationHandler.END
+
+    try:
+        client = await asyncio.to_thread(manager.create_client, name)
+        await _send_created_client(message, client)
+    except Exception as exc:
+        LOGGER.exception("Failed to create a client")
+        await message.reply_text(f"Не удалось создать клиента: {exc}")
+    await _show_menu(message)
+    return ConversationHandler.END
+
+
+async def revoke_server_action(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_ids: set[int],
+    store: ClientStore,
+) -> int:
+    query = update.callback_query
+    if not _authorized(update, admin_ids):
+        await query.answer()
+        await query.message.reply_text("Доступ запрещён.")
+        return ConversationHandler.END
+    await query.answer()
+    server_id = query.data.partition(":")[2]
+    rows = await asyncio.to_thread(store.active_clients, server_id)
+    message = update.effective_message
+    if not rows:
+        await message.reply_text("На этом сервере нет активных пользователей.")
+        await _show_menu(message)
+        return ConversationHandler.END
+
+    buttons = [
+        InlineKeyboardButton(
+            f"{row['name']} — {row['address']}",
+            callback_data=f"revoke_client:{row['client_id']}",
+        )
+        for row in rows
+    ]
+    keyboard_rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+    keyboard_rows.append(
+        [InlineKeyboardButton("↩️ В меню", callback_data="menu:cancel")]
+    )
+    await message.reply_text(
+        "Выберите пользователя для удаления:",
+        reply_markup=InlineKeyboardMarkup(keyboard_rows),
+    )
+    return REVOKE_CLIENT
+
+
+async def revoke_client_action(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_ids: set[int],
+    managers: dict[str, AmneziaWGManager],
+    store: ClientStore,
+) -> int:
+    query = update.callback_query
+    if not _authorized(update, admin_ids):
+        await query.answer()
+        await query.message.reply_text("Доступ запрещён.")
+        return ConversationHandler.END
+    await query.answer()
+    client_id = query.data.partition(":")[2]
+    message = update.effective_message
+    try:
+        name = await _revoke_client(client_id, managers, store)
+        await message.reply_text(f"Пользователь {name} удалён с сервера.")
+    except Exception as exc:
+        LOGGER.exception("Failed to revoke a client")
+        await message.reply_text(f"Не удалось удалить пользователя: {exc}")
+    await _show_menu(message)
+    return ConversationHandler.END
+
+
+async def cancel_menu(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_ids: set[int],
+) -> int:
+    if not _authorized(update, admin_ids):
+        await update.effective_message.reply_text("Доступ запрещён.")
+        return ConversationHandler.END
+    context.user_data.pop("pending_client_name", None)
+    query = update.callback_query
+    if query is not None:
+        await query.answer()
+        await query.edit_message_text(
+            "Выберите действие:", reply_markup=_main_menu_markup()
+        )
+    else:
+        await update.effective_message.reply_text(
+            "Действие отменено.", reply_markup=_main_menu_markup()
+        )
+    return ConversationHandler.END
 
 
 async def new_command(
@@ -455,6 +698,10 @@ async def new_command(
         await message.reply_text(f"Не удалось создать клиента: {exc}")
         return
 
+    await _send_created_client(message, client)
+
+
+async def _send_created_client(message: Any, client: CreatedClient) -> None:
     try:
         with client.config_path.open("rb") as profile_file:
             await message.reply_document(
@@ -515,20 +762,26 @@ async def revoke_command(
     if len(context.args) != 1:
         await message.reply_text("Использование: /revoke <id>")
         return
-    row = await asyncio.to_thread(store.get, context.args[0])
-    if row is None or not row["active"]:
-        await message.reply_text("Активный клиент с таким ID не найден.")
-        return
-    manager = managers.get(row["server_id"])
-    if manager is None:
-        await message.reply_text("Сервер клиента не настроен; отозвать его автоматически нельзя.")
-        return
     try:
-        name = await asyncio.to_thread(manager.revoke_client, context.args[0])
+        name = await _revoke_client(context.args[0], managers, store)
         await message.reply_text(f"Клиент {name} отозван.")
     except Exception as exc:
         LOGGER.exception("Failed to revoke a client")
         await message.reply_text(f"Не удалось отозвать клиента: {exc}")
+
+
+async def _revoke_client(
+    client_id: str,
+    managers: dict[str, AmneziaWGManager],
+    store: ClientStore,
+) -> str:
+    row = await asyncio.to_thread(store.get, client_id)
+    if row is None or not row["active"]:
+        raise ValueError("Активный клиент с таким ID не найден.")
+    manager = managers.get(row["server_id"])
+    if manager is None:
+        raise ValueError("Сервер клиента не настроен; отозвать его автоматически нельзя.")
+    return await asyncio.to_thread(manager.revoke_client, client_id)
 
 
 async def servers_command(
@@ -563,6 +816,78 @@ def main() -> None:
         builder.request(HTTPXRequest(proxy=telegram_proxy))
         builder.get_updates_request(HTTPXRequest(proxy=telegram_proxy))
     application = builder.build()
+    menu_entry = CallbackQueryHandler(
+        lambda update, context: menu_action(
+            update, context, admin_ids, servers, store
+        ),
+        pattern=r"^menu:(create|revoke|clients|servers)$",
+    )
+    application.add_handler(
+        ConversationHandler(
+            entry_points=[menu_entry],
+            states={
+                CREATE_NAME: [
+                    MessageHandler(
+                        filters.TEXT & ~filters.COMMAND,
+                        lambda update, context: create_name_input(
+                            update, context, admin_ids, servers
+                        ),
+                    )
+                ],
+                CREATE_SERVER: [
+                    CallbackQueryHandler(
+                        lambda update, context: create_server_action(
+                            update, context, admin_ids, managers
+                        ),
+                        pattern=r"^create_server:",
+                    )
+                ],
+                REVOKE_SERVER: [
+                    CallbackQueryHandler(
+                        lambda update, context: revoke_server_action(
+                            update, context, admin_ids, store
+                        ),
+                        pattern=r"^revoke_server:",
+                    )
+                ],
+                REVOKE_CLIENT: [
+                    CallbackQueryHandler(
+                        lambda update, context: revoke_client_action(
+                            update, context, admin_ids, managers, store
+                        ),
+                        pattern=r"^revoke_client:",
+                    )
+                ],
+            },
+            fallbacks=[
+                CommandHandler(
+                    "start",
+                    lambda update, context: start_command(
+                        update, context, admin_ids
+                    ),
+                ),
+                CommandHandler(
+                    "cancel",
+                    lambda update, context: cancel_menu(
+                        update, context, admin_ids
+                    ),
+                ),
+                CallbackQueryHandler(
+                    lambda update, context: menu_action(
+                        update, context, admin_ids, servers, store
+                    ),
+                    pattern=r"^menu:(create|revoke|clients|servers)$",
+                ),
+                CallbackQueryHandler(
+                    lambda update, context: cancel_menu(
+                        update, context, admin_ids
+                    ),
+                    pattern=r"^menu:cancel$",
+                ),
+            ],
+            allow_reentry=True,
+        )
+    )
     application.add_handler(
         CommandHandler(
             "start",

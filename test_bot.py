@@ -10,11 +10,15 @@ from unittest.mock import AsyncMock, Mock, patch
 from bot import (
     AmneziaWGManager,
     ClientStore,
+    CREATE_SERVER,
     CreatedClient,
+    REVOKE_CLIENT,
     ServerSettings,
     _qr_image,
+    create_name_input,
     new_command,
     parse_script_response,
+    revoke_server_action,
 )
 
 
@@ -206,6 +210,74 @@ class AmneziaScriptTests(unittest.TestCase):
                 self.assertEqual(
                     message.reply_photo.await_args.kwargs["caption"],
                     "QR-код ключа vpn:// для AmneziaVPN",
+                )
+
+        asyncio.run(run_test())
+
+    def test_create_flow_validates_name_then_offers_server_buttons(self) -> None:
+        async def run_test() -> None:
+            message = SimpleNamespace(
+                text="alice",
+                reply_text=AsyncMock(),
+            )
+            update = SimpleNamespace(
+                effective_user=SimpleNamespace(id=123),
+                effective_chat=SimpleNamespace(type="private"),
+                effective_message=message,
+            )
+            context = SimpleNamespace(user_data={})
+            server = ServerSettings(
+                server_id="main",
+                client_script=Path("manage.sh"),
+                config_path=Path("awg0.conf"),
+                endpoint="vpn.example.com:51820",
+            )
+
+            state = await create_name_input(update, context, {123}, [server])
+
+            self.assertEqual(state, CREATE_SERVER)
+            self.assertEqual(context.user_data["pending_client_name"], "alice")
+            markup = message.reply_text.await_args.kwargs["reply_markup"]
+            self.assertEqual(
+                markup.inline_keyboard[0][0].callback_data,
+                "create_server:main",
+            )
+
+        asyncio.run(run_test())
+
+    def test_revoke_flow_lists_only_clients_on_selected_server(self) -> None:
+        async def run_test() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                store = ClientStore(Path(directory) / "clients.sqlite3")
+                store.add("client1", "main", "alice", "192.0.2.2/32", Path("alice.conf"))
+                store.add("client2", "backup", "bob", "192.0.2.3/32", Path("bob.conf"))
+                message = SimpleNamespace(reply_text=AsyncMock())
+                query = SimpleNamespace(
+                    data="revoke_server:main",
+                    answer=AsyncMock(),
+                )
+                update = SimpleNamespace(
+                    effective_user=SimpleNamespace(id=123),
+                    effective_chat=SimpleNamespace(type="private"),
+                    effective_message=message,
+                    callback_query=query,
+                )
+
+                state = await revoke_server_action(
+                    update, SimpleNamespace(), {123}, store
+                )
+
+                self.assertEqual(state, REVOKE_CLIENT)
+                markup = message.reply_text.await_args.kwargs["reply_markup"]
+                client_buttons = [
+                    button
+                    for row in markup.inline_keyboard
+                    for button in row
+                    if button.callback_data.startswith("revoke_client:")
+                ]
+                self.assertEqual(
+                    [button.callback_data for button in client_buttons],
+                    ["revoke_client:client1"],
                 )
 
         asyncio.run(run_test())
