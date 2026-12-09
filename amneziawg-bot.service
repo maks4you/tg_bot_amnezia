@@ -1,0 +1,22 @@
+[Unit]
+Description=Telegram bot for AmneziaWG client management
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/amneziawg-bot
+EnvironmentFile=/etc/amneziawg-bot.env
+ExecStart=/opt/amneziawg-bot/.venv/bin/python /opt/amneziawg-bot/bot.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/amnezia/amneziawg /var/lib/amneziawg-bot
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+[
+  {
+    "id": "main",
+    "client_script": "/usr/local/sbin/manage_amneziawg.sh",
+    "config_path": "/etc/amnezia/amneziawg/awg0.conf",
+    "endpoint": "203.0.113.1:51820"
+  }
+]
